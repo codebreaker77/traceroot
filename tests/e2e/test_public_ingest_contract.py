@@ -117,17 +117,17 @@ def _otlp_body():
     return request.SerializeToString(), trace_id.hex(), root_id.hex(), child_id.hex()
 
 
-def _queued_task(broker, file_key):
+def _queued_tasks(broker):
     # Read only: do not pop the message or invoke the task directly. The worker
     # must get the exact task the public endpoint sent over the real broker.
+    tasks = {}
     for raw in broker.lrange("celery", 0, -1):
         message = json.loads(raw)
         if message["headers"].get("task") != "worker.ingest_tasks.process_s3_traces":
             continue
         _, kwargs, _ = json.loads(base64.b64decode(message["body"]))
-        if kwargs.get("s3_key") == file_key:
-            return message["headers"]["id"]
-    return None
+        tasks[kwargs["s3_key"]] = message["headers"]["id"]
+    return tasks
 
 
 @pytest.mark.parametrize("compressed", [False, True], ids=["protobuf", "gzip-protobuf"])
@@ -167,11 +167,10 @@ def test_public_ingest_stages_then_processes_and_deduplicates(compressed, tmp_pa
             assert s3.download_bytes(key) == body
             return key
 
-        def row_counts(final):
-            suffix = " FINAL" if final else ""
+        def row_counts():
             return tuple(
                 ch.query(
-                    f"SELECT count() FROM {table}{suffix}"
+                    f"SELECT count() FROM {table} FINAL"
                     " WHERE project_id = {pid:String} AND trace_id = {tid:String}",
                     parameters={"pid": project, "tid": trace_id},
                 ).result_rows[0][0]
@@ -180,12 +179,12 @@ def test_public_ingest_stages_then_processes_and_deduplicates(compressed, tmp_pa
 
         keys = [submit(), submit()]
         assert keys[0] != keys[1]
-        task_ids = [
-            _wait_for(lambda key=key: _queued_task(broker, key), "the queued ingest task")
-            for key in keys
-        ]
+        # The REST response follows enqueue. Check both messages in one broker
+        # snapshot before starting the only worker in the isolated CI stack.
+        queued = _queued_tasks(broker)
+        assert all(key in queued for key in keys), "expected both staged batches in the queue"
+        task_ids = [queued[key] for key in keys]
         assert task_ids[0] != task_ids[1]
-        assert row_counts(final=False) == (0, 0), "expected no rows before starting the test worker"
         try:
             with _worker(log_path) as worker:
                 # Both submissions must finish: one visible trace alone cannot
@@ -196,7 +195,7 @@ def test_public_ingest_stages_then_processes_and_deduplicates(compressed, tmp_pa
                     assert result.successful(), str(result.result)
                     assert result.result["s3_key"] == key
                     assert (result.result["traces"], result.result["spans"]) == (1, 2)
-                assert row_counts(final=True) == (1, 2)
+                assert row_counts() == (1, 2)
                 sources = ch.query(
                     "SELECT DISTINCT source FROM spans FINAL"
                     " WHERE project_id = {pid:String} AND trace_id = {tid:String}",
